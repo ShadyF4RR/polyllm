@@ -1,0 +1,26 @@
+{
+  "name": "chat2api",
+  "version": "2.0.0",
+  "description": "OpenAI-compatible API server bridging multiple AI providers (Codex, Claude, Mistral, Ollama)",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "dev": "node server.js",
+    "test": "node test/mock-providers.js codex exec - < /dev/null"
+  },
+  "engines": {
+    "node": ">=18"
+  },
+  "keywords": [
+    "openai",
+    "api",
+    "proxy",
+    "codex",
+    "claude",
+    "mistral",
+    "ollama",
+    "llm",
+    "bridge"
+  ],
+  "license": "MIT"
+}
