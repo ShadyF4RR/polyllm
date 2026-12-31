@@ -5,6 +5,10 @@ const crypto = require('crypto');
 const { resolveProvider, listAllModels, PROVIDERS } = require('./src/providers');
 const { SessionStore } = require('./src/sessions');
 const { messagesToPrompt, lastUserMessage, extractSystemPrompt } = require('./src/translate');
+const aliases = require('./src/aliases');
+const logger = require('./src/logger');
+const rateLimit = require('./src/ratelimit');
+const fallback = require('./src/fallback');
 
 // ---------------------------------------------------------------------------
 // Configuration (all via environment variables)
@@ -52,12 +56,13 @@ function sseChunk(id, model, delta) {
   };
 }
 
-function sendJson(res, status, obj) {
+function sendJson(res, status, obj, extraHeaders = {}) {
   const body = JSON.stringify(obj);
   res.writeHead(status, {
     'Content-Type': 'application/json',
     'Content-Length': Buffer.byteLength(body),
     'Access-Control-Allow-Origin': '*',
+    ...extraHeaders,
   });
   res.end(body);
 }
@@ -96,7 +101,135 @@ function checkAuth(req) {
   return header === `Bearer ${CONFIG.apiKey}`;
 }
 
+/** Get a client identifier for rate limiting (API key or IP). */
+function getClientId(req) {
+  if (CONFIG.apiKey) {
+    const header = req.headers.authorization || '';
+    return header.replace('Bearer ', '') || req.socket.remoteAddress;
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+
+/**
+ * Execute a completion with fallback chain support.
+ * Tries the primary provider first, then each fallback in order.
+ */
+async function executeWithFallback({
+  providerName,
+  provider,
+  model,
+  body,
+  prompt,
+  systemPrompt,
+  threadId,
+  wantsStream,
+  onDelta,
+}) {
+  const chain = [
+    { provider: providerName, model },
+    ...fallback.getChain(providerName),
+  ];
+
+  let lastError = null;
+  const attempts = [];
+
+  for (let i = 0; i < chain.length; i++) {
+    const attempt = chain[i];
+    const isPrimary = i === 0;
+    const attemptProviderName = attempt.provider;
+    const attemptProvider = PROVIDERS[attemptProviderName];
+    if (!attemptProvider) {
+      attempts.push({ provider: attemptProviderName, error: 'unknown provider' });
+      continue;
+    }
+
+    // Resolve the model for this attempt.
+    let attemptModel = attempt.model || model;
+    // For fallback attempts with no explicit model, use the provider's default.
+    if (!isPrimary && !attempt.model) {
+      attemptModel = undefined; // let provider use its default
+    }
+
+    const attemptIsCli = attemptProviderName === 'codex' || attemptProviderName === 'claude';
+
+    // For CLI fallback attempts, ensure we have a prompt. For HTTP attempts,
+    // ensure the body has the right model.
+    const attemptPrompt = attemptIsCli ? prompt : '';
+    const attemptBody = attemptIsCli ? null : { ...body, model: attemptModel || body.model };
+
+    try {
+      const result = wantsStream
+        ? attemptIsCli
+          ? await attemptProvider.streamComplete({
+              prompt: attemptPrompt,
+              model: attemptModel,
+              threadId: isPrimary ? threadId : undefined,
+              systemPrompt,
+              onDelta,
+            })
+          : await attemptProvider.streamComplete({ body: attemptBody, onDelta })
+        : attemptIsCli
+          ? await attemptProvider.complete({
+              prompt: attemptPrompt,
+              model: attemptModel,
+              threadId: isPrimary ? threadId : undefined,
+              systemPrompt,
+            })
+          : await attemptProvider.complete({ body: attemptBody });
+
+      return {
+        result,
+        providerName: attemptProviderName,
+        model: result.model || attemptModel || model,
+        fallbackUsed: !isPrimary,
+        attempts,
+      };
+    } catch (err) {
+      lastError = err;
+      attempts.push({ provider: attemptProviderName, error: err.message });
+      // Continue to next fallback.
+    }
+  }
+
+  // All attempts failed.
+  const errMsg = attempts.length > 1
+    ? `All providers failed. Attempts: ${attempts.map((a) => `${a.provider}: ${a.error}`).join('; ')}`
+    : lastError?.message || 'Unknown error';
+  throw new Error(errMsg);
+}
+
 async function handleChatCompletions(req, res) {
+  const startTime = Date.now();
+  const requestId = crypto.randomUUID();
+  const clientId = getClientId(req);
+
+  // --- Rate limiting ---
+  const rate = rateLimit.check(clientId);
+  if (!rate.allowed) {
+    logger.log({
+      method: 'POST',
+      path: '/v1/chat/completions',
+      status: 429,
+      latency_ms: Date.now() - startTime,
+      error: 'rate_limited',
+      client: clientId,
+    });
+    res.writeHead(429, {
+      'Content-Type': 'application/json',
+      'Retry-After': Math.ceil(rate.retryAfterMs / 1000),
+      'X-RateLimit-Remaining': '0',
+      'Access-Control-Allow-Origin': '*',
+    });
+    res.end(JSON.stringify({
+      error: {
+        message: `Rate limit exceeded. Retry after ${Math.ceil(rate.retryAfterMs / 1000)}s.`,
+        type: 'rate_limit_error',
+        code: 'rate_limit_exceeded',
+      },
+    }));
+    return;
+  }
+
   let body;
   try {
     body = JSON.parse(await readBody(req));
@@ -111,42 +244,46 @@ async function handleChatCompletions(req, res) {
     return;
   }
 
-  const model = body.model || '';
+  const originalModel = body.model || '';
+  // --- Model alias resolution ---
+  const model = aliases.resolveAlias(originalModel);
+  const aliasUsed = model !== originalModel ? originalModel : null;
+
   const wantsStream = body.stream === true;
   const sessionId = req.headers['x-polyllm-session'] || null;
   const explicitProvider = req.headers['x-polyllm-provider'] || null;
 
-  // Resolve which provider handles this request.
+  // Resolve which provider handles this request (after alias resolution).
   const { name: providerName, provider } = resolveProvider(model, explicitProvider);
 
   // Session lookup is namespaced per provider.
   const existingThreadId = sessionId ? sessions.get(providerName, sessionId) : null;
 
-  const requestId = crypto.randomUUID();
-
-  // CLI-based providers (codex, claude) need a flattened prompt string.
-  // HTTP-based providers (mistral, ollama) take the original messages.
+  // Always compute the flattened prompt — needed for CLI providers and for
+  // fallback chains that cross between CLI and HTTP provider types.
   const isCliProvider = providerName === 'codex' || providerName === 'claude';
 
-  let prompt = '';
-  let systemPrompt = '';
-  if (isCliProvider) {
-    prompt = existingThreadId
-      ? lastUserMessage(messages)
-      : messagesToPrompt(messages);
-    systemPrompt = extractSystemPrompt(messages);
-    if (!prompt.trim()) {
-      sendError(res, 400, 'Could not extract any text from messages', 'invalid_request_error');
-      return;
-    }
+  const prompt = existingThreadId
+    ? lastUserMessage(messages)
+    : messagesToPrompt(messages);
+  const systemPrompt = extractSystemPrompt(messages);
+
+  if (isCliProvider && !prompt.trim()) {
+    sendError(res, 400, 'Could not extract any text from messages', 'invalid_request_error');
+    return;
   }
 
+  // Update body.model to the resolved model for HTTP providers.
+  if (model) body.model = model;
+
+  // --- Streaming path ---
   if (wantsStream) {
     res.writeHead(200, {
       'Content-Type': 'text/event-stream',
       'Cache-Control': 'no-cache',
       Connection: 'keep-alive',
       'Access-Control-Allow-Origin': '*',
+      'X-RateLimit-Remaining': String(rate.remaining),
     });
     res.write(': stream start\n\n');
 
@@ -160,22 +297,59 @@ async function handleChatCompletions(req, res) {
     };
 
     try {
-      const result = isCliProvider
-        ? await provider.streamComplete({ prompt, model: model || undefined, threadId: existingThreadId || undefined, systemPrompt, onDelta })
-        : await provider.streamComplete({ body, onDelta });
+      const { result, providerName: usedProvider, model: usedModel, fallbackUsed, attempts } =
+        await executeWithFallback({
+          providerName,
+          provider,
+          model: model || undefined,
+          body,
+          prompt,
+          systemPrompt,
+          threadId: existingThreadId || undefined,
+          wantsStream: true,
+          onDelta,
+        });
 
-      if (sessionId && result.threadId) sessions.set(providerName, sessionId, result.threadId);
+      if (sessionId && result.threadId) sessions.set(usedProvider, sessionId, result.threadId);
 
       // Flush anything not yet streamed.
       if (!emittedAny && result.text) onDelta(result.text);
 
+      logger.log({
+        method: 'POST',
+        path: '/v1/chat/completions',
+        provider: usedProvider,
+        model: usedModel,
+        alias: aliasUsed,
+        status: 200,
+        latency_ms: Date.now() - startTime,
+        streaming: true,
+        fallback_used: fallbackUsed,
+        attempts: attempts.length,
+        session_id: sessionId,
+        input_tokens: result.usage?.input_tokens || result.usage?.prompt_tokens || 0,
+        output_tokens: result.usage?.output_tokens || result.usage?.completion_tokens || 0,
+      });
+
       res.write(`data: ${JSON.stringify({
-        ...sseChunk(requestId, result.model || responseModel, {}),
+        ...sseChunk(requestId, usedModel || responseModel, {}),
         choices: [{ index: 0, delta: {}, finish_reason: 'stop' }],
       })}\n\n`);
       res.write('data: [DONE]\n\n');
       res.end();
     } catch (err) {
+      logger.log({
+        method: 'POST',
+        path: '/v1/chat/completions',
+        provider: providerName,
+        model,
+        alias: aliasUsed,
+        status: 502,
+        latency_ms: Date.now() - startTime,
+        streaming: true,
+        error: err.message,
+        session_id: sessionId,
+      });
       res.write(`data: ${JSON.stringify({ error: { message: err.message, type: 'server_error' } })}\n\n`);
       res.write('data: [DONE]\n\n');
       res.end();
@@ -183,23 +357,62 @@ async function handleChatCompletions(req, res) {
     return;
   }
 
-  // Non-streaming path.
+  // --- Non-streaming path ---
   try {
-    const result = isCliProvider
-      ? await provider.complete({ prompt, model: model || undefined, threadId: existingThreadId || undefined, systemPrompt })
-      : await provider.complete({ body });
+    const { result, providerName: usedProvider, model: usedModel, fallbackUsed, attempts } =
+      await executeWithFallback({
+        providerName,
+        provider,
+        model: model || undefined,
+        body,
+        prompt,
+        systemPrompt,
+        threadId: existingThreadId || undefined,
+        wantsStream: false,
+        onDelta: null,
+      });
 
-    if (sessionId && result.threadId) sessions.set(providerName, sessionId, result.threadId);
+    if (sessionId && result.threadId) sessions.set(usedProvider, sessionId, result.threadId);
+
+    logger.log({
+      method: 'POST',
+      path: '/v1/chat/completions',
+      provider: usedProvider,
+      model: usedModel,
+      alias: aliasUsed,
+      status: 200,
+      latency_ms: Date.now() - startTime,
+      streaming: false,
+      fallback_used: fallbackUsed,
+      attempts: attempts.length,
+      session_id: sessionId,
+      input_tokens: result.usage?.input_tokens || result.usage?.prompt_tokens || 0,
+      output_tokens: result.usage?.output_tokens || result.usage?.completion_tokens || 0,
+    });
 
     sendJson(res, 200, chatCompletionResponse(
       requestId,
-      result.model || model || `${providerName}-default`,
+      usedModel || model || `${usedProvider}-default`,
       result.text,
       result.threadId,
-      providerName,
+      usedProvider,
       result.usage
-    ));
+    ), {
+      'X-RateLimit-Remaining': String(rate.remaining),
+    });
   } catch (err) {
+    logger.log({
+      method: 'POST',
+      path: '/v1/chat/completions',
+      provider: providerName,
+      model,
+      alias: aliasUsed,
+      status: 502,
+      latency_ms: Date.now() - startTime,
+      streaming: false,
+      error: err.message,
+      session_id: sessionId,
+    });
     sendError(res, 502, err.message);
   }
 }
@@ -228,6 +441,12 @@ const server = http.createServer(async (req, res) => {
     sendJson(res, 200, {
       status: 'ok',
       providers: Object.keys(PROVIDERS),
+      features: {
+        aliases: Object.keys(aliases.listAliases()).length > 0,
+        logging: logger.isEnabled(),
+        rate_limit: rateLimit.isEnabled(),
+        fallback: Object.keys(fallback.listChains()).length > 0,
+      },
     });
     return;
   }
@@ -245,6 +464,10 @@ const server = http.createServer(async (req, res) => {
         data.push({ id, object: 'model', created: 0, owned_by: providerName });
       }
     }
+    // Include aliases as models too.
+    for (const [alias, target] of Object.entries(aliases.listAliases())) {
+      data.push({ id: alias, object: 'model', created: 0, owned_by: 'alias', alias_of: target });
+    }
     sendJson(res, 200, { object: 'list', data });
     return;
   }
@@ -258,8 +481,18 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(CONFIG.port, CONFIG.host, () => {
+  const aliasList = aliases.listAliases();
+  const fallbackChains = fallback.listChains();
   console.log(`polyllm listening on http://${CONFIG.host}:${CONFIG.port}`);
   console.log(`  Providers    : ${Object.keys(PROVIDERS).join(', ')}`);
   console.log(`  Auth         : ${CONFIG.apiKey ? 'enabled' : 'disabled'}`);
+  console.log(`  Aliases      : ${Object.keys(aliasList).length > 0 ? Object.keys(aliasList).join(', ') : 'none'}`);
+  console.log(`  Rate limit   : ${rateLimit.isEnabled() ? `${rateLimit.config.maxRequests} req/${rateLimit.config.windowMs / 1000}s` : 'disabled'}`);
+  console.log(`  Logging      : ${logger.isEnabled() ? 'enabled' : 'disabled'}`);
+  console.log(`  Fallbacks    : ${Object.keys(fallbackChains).length > 0 ? Object.entries(fallbackChains).map(([k, v]) => `${k}→${v.map((e) => typeof e === 'string' ? e : e.provider).join('→')}`).join(', ') : 'none'}`);
   console.log(`  Endpoints    : POST /v1/chat/completions, GET /v1/models, GET /health`);
 });
+
+// Graceful shutdown.
+process.on('SIGINT', () => { logger.close(); process.exit(0); });
+process.on('SIGTERM', () => { logger.close(); process.exit(0); });

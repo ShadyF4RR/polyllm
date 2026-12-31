@@ -31,6 +31,10 @@ polyllm is a zero-dependency Node.js server that sits in front of multiple AI ba
 - **Auto-detection** — provider is chosen from the model name (`gpt-*` → Codex, `claude-*` → Claude, etc.)
 - **Streaming** — SSE token-by-token streaming for all providers
 - **Session continuity** — multi-turn conversations via `x-polyllm-session` header
+- **Model aliases** — map friendly names like `fast` or `smart` to any provider model
+- **Fallback chains** — automatically retry with backup providers on failure
+- **Rate limiting** — token bucket rate limiter with per-client tracking
+- **Request logging** — JSONL audit log with latency, tokens, provider, and fallback info
 - **Zero dependencies** — pure Node.js 18+, no `npm install` needed
 - **Optional auth** — set `POLYLLM_KEY` to require a bearer token
 - **CORS enabled** — works with browser-based clients out of the box
@@ -186,7 +190,16 @@ Health check. No authentication required.
 
 ```bash
 curl http://127.0.0.1:8080/health
-# {"status":"ok","providers":["codex","claude","mistral","ollama"]}
+# {
+#   "status": "ok",
+#   "providers": ["codex", "claude", "mistral", "ollama"],
+#   "features": {
+#     "aliases": true,
+#     "logging": true,
+#     "rate_limit": true,
+#     "fallback": true
+#   }
+# }
 ```
 
 ## Multi-Turn Conversations
@@ -220,8 +233,100 @@ Sessions are namespaced per provider and expire after 1 hour of inactivity. They
 | `PORT` | `8080` | Listen port |
 | `HOST` | `127.0.0.1` | Listen address (use `0.0.0.0` for LAN access) |
 | `POLYLLM_KEY` | *(empty)* | Require `Authorization: Bearer <key>` when set |
+| `POLYLLM_ALIASES` | *(empty)* | JSON map of alias → model ID |
+| `POLYLLM_ALIASES_FILE` | *(empty)* | Path to JSON file with aliases |
+| `POLYLLM_FALLBACK` | *(empty)* | JSON map of provider → fallback chain |
+| `POLYLLM_RATE_LIMIT` | `0` (off) | Max requests per window |
+| `POLYLLM_RATE_WINDOW_MS` | `60000` | Rate limit window in ms |
+| `POLYLLM_RATE_BURST` | same as limit | Burst allowance |
+| `POLYLLM_LOG_FILE` | *(empty)* | Path to JSONL request log |
+| `POLYLLM_LOG_BODY` | off | Set to `1` to log request/response bodies |
 
 Provider-specific variables are documented in each provider section above.
+
+## Advanced Features
+
+### Model Aliases
+
+Map friendly names to any provider model. Aliases are resolved before provider detection, so an alias can point to any provider.
+
+```bash
+export POLYLLM_ALIASES='{"fast":"claude-haiku-4-5-20251001","smart":"gpt-6.3-astra","cheap":"mistral-small-latest"}'
+```
+
+Or use a file:
+
+```bash
+export POLYLLM_ALIASES_FILE=/etc/polyllm/aliases.json
+```
+
+```json
+{
+  "fast": "claude-haiku-4-5-20251001",
+  "smart": "gpt-6.3-astra",
+  "cheap": "mistral-small-latest",
+  "local": "llama3:8b"
+}
+```
+
+Aliases appear in `GET /v1/models` with `owned_by: "alias"` and an `alias_of` field. Chained aliases are supported (alias → alias → model).
+
+### Fallback Chains
+
+Automatically retry with backup providers when the primary fails. Works across provider types (e.g., HTTP → CLI).
+
+```bash
+# Simple format — uses the fallback provider's default model:
+export POLYLLM_FALLBACK='{"claude":["codex","mistral"],"mistral":["ollama"]}'
+
+# Detailed format — explicit model per fallback:
+export POLYLLM_FALLBACK='{"claude":[{"provider":"codex","model":"gpt-6.3-astra"},{"provider":"mistral","model":"mistral-large-latest"}]}'
+```
+
+When a request to `claude` fails, polyllm tries `codex`, then `mistral`. The response includes the actual provider used. The log records `fallback_used: true` and the number of attempts.
+
+### Rate Limiting
+
+Token bucket rate limiter with per-client tracking (by API key or IP).
+
+```bash
+export POLYLLM_RATE_LIMIT=60          # max requests per window
+export POLYLLM_RATE_WINDOW_MS=60000   # window size (default: 1 minute)
+export POLYLLM_RATE_BURST=90          # burst allowance (default: same as limit)
+```
+
+When exceeded, returns `429 Too Many Requests` with `Retry-After` and `X-RateLimit-Remaining` headers. All responses include `X-RateLimit-Remaining`.
+
+### Request Logging
+
+JSONL audit log with one entry per request.
+
+```bash
+export POLYLLM_LOG_FILE=/var/log/polyllm/requests.jsonl
+# Optional: include request/response bodies (default: off)
+export POLYLLM_LOG_BODY=1
+```
+
+Each log entry contains:
+
+```json
+{
+  "ts": "2026-01-01T12:00:00.000Z",
+  "method": "POST",
+  "path": "/v1/chat/completions",
+  "provider": "claude",
+  "model": "claude-haiku-4-5-20251001",
+  "alias": "fast",
+  "status": 200,
+  "latency_ms": 1234,
+  "streaming": false,
+  "fallback_used": false,
+  "attempts": 0,
+  "session_id": "my-conv-1",
+  "input_tokens": 100,
+  "output_tokens": 50
+}
+```
 
 ## Running in the Background
 
@@ -245,6 +350,10 @@ Environment=PORT=8080
 Environment=HOST=0.0.0.0
 Environment=POLYLLM_KEY=your-secret-key
 Environment=MISTRAL_API_KEY=your-mistral-key
+Environment=POLYLLM_ALIASES={"fast":"claude-haiku-4-5-20251001","smart":"gpt-6.3-astra"}
+Environment=POLYLLM_FALLBACK={"claude":["codex"]}
+Environment=POLYLLM_RATE_LIMIT=60
+Environment=POLYLLM_LOG_FILE=/var/log/polyllm/requests.jsonl
 
 [Install]
 WantedBy=multi-user.target
