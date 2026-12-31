@@ -111,17 +111,25 @@ function getClientId(req) {
 }
 
 /**
- * Execute a completion with fallback chain support.
- * Tries the primary provider first, then each fallback in order.
+ * Execute a completion with fallback chain support and per-provider thread
+ * continuity.
+ *
+ * Each provider in the chain maintains its own thread for the session:
+ * - If the provider already has a thread for this session, it resumes it
+ *   (only the newest user message is sent).
+ * - If not, it starts a fresh thread with the full flattened history.
+ * - After success, the thread ID is stored under that provider's namespace.
+ *
+ * This means failover and failback both preserve each provider's native
+ * agentic context (tool calls, file changes, etc.).
  */
 async function executeWithFallback({
   providerName,
-  provider,
   model,
   body,
-  prompt,
+  messages,
   systemPrompt,
-  threadId,
+  sessionId,
   wantsStream,
   onDelta,
 }) {
@@ -129,6 +137,11 @@ async function executeWithFallback({
     { provider: providerName, model },
     ...fallback.getChain(providerName),
   ];
+
+  // Pre-compute both prompt variants — used depending on whether each
+  // provider has an existing thread.
+  const fullPrompt = messagesToPrompt(messages);
+  const lastMessage = lastUserMessage(messages);
 
   let lastError = null;
   const attempts = [];
@@ -145,17 +158,29 @@ async function executeWithFallback({
 
     // Resolve the model for this attempt.
     let attemptModel = attempt.model || model;
-    // For fallback attempts with no explicit model, use the provider's default.
     if (!isPrimary && !attempt.model) {
       attemptModel = undefined; // let provider use its default
     }
 
     const attemptIsCli = attemptProviderName === 'codex' || attemptProviderName === 'claude';
 
-    // For CLI fallback attempts, ensure we have a prompt. For HTTP attempts,
-    // ensure the body has the right model.
-    const attemptPrompt = attemptIsCli ? prompt : '';
-    const attemptBody = attemptIsCli ? null : { ...body, model: attemptModel || body.model };
+    // Look up this provider's own thread for the session.
+    const attemptThreadId = sessionId
+      ? sessions.get(attemptProviderName, sessionId)
+      : null;
+
+    // Compute the prompt for this specific attempt.
+    let attemptPrompt = '';
+    let attemptBody = null;
+    if (attemptIsCli) {
+      attemptPrompt = attemptThreadId ? lastMessage : fullPrompt;
+      if (!attemptPrompt.trim()) {
+        attempts.push({ provider: attemptProviderName, error: 'empty prompt' });
+        continue;
+      }
+    } else {
+      attemptBody = { ...body, model: attemptModel || body.model };
+    }
 
     try {
       const result = wantsStream
@@ -163,7 +188,7 @@ async function executeWithFallback({
           ? await attemptProvider.streamComplete({
               prompt: attemptPrompt,
               model: attemptModel,
-              threadId: isPrimary ? threadId : undefined,
+              threadId: attemptThreadId || undefined,
               systemPrompt,
               onDelta,
             })
@@ -172,10 +197,15 @@ async function executeWithFallback({
           ? await attemptProvider.complete({
               prompt: attemptPrompt,
               model: attemptModel,
-              threadId: isPrimary ? threadId : undefined,
+              threadId: attemptThreadId || undefined,
               systemPrompt,
             })
           : await attemptProvider.complete({ body: attemptBody });
+
+      // Store the thread ID under THIS provider's namespace.
+      if (sessionId && result.threadId) {
+        sessions.set(attemptProviderName, sessionId, result.threadId);
+      }
 
       return {
         result,
@@ -183,6 +213,7 @@ async function executeWithFallback({
         model: result.model || attemptModel || model,
         fallbackUsed: !isPrimary,
         attempts,
+        threadResumed: !!attemptThreadId,
       };
     } catch (err) {
       lastError = err;
@@ -254,24 +285,9 @@ async function handleChatCompletions(req, res) {
   const explicitProvider = req.headers['x-polyllm-provider'] || null;
 
   // Resolve which provider handles this request (after alias resolution).
-  const { name: providerName, provider } = resolveProvider(model, explicitProvider);
+  const { name: providerName } = resolveProvider(model, explicitProvider);
 
-  // Session lookup is namespaced per provider.
-  const existingThreadId = sessionId ? sessions.get(providerName, sessionId) : null;
-
-  // Always compute the flattened prompt — needed for CLI providers and for
-  // fallback chains that cross between CLI and HTTP provider types.
-  const isCliProvider = providerName === 'codex' || providerName === 'claude';
-
-  const prompt = existingThreadId
-    ? lastUserMessage(messages)
-    : messagesToPrompt(messages);
   const systemPrompt = extractSystemPrompt(messages);
-
-  if (isCliProvider && !prompt.trim()) {
-    sendError(res, 400, 'Could not extract any text from messages', 'invalid_request_error');
-    return;
-  }
 
   // Update body.model to the resolved model for HTTP providers.
   if (model) body.model = model;
@@ -297,20 +313,17 @@ async function handleChatCompletions(req, res) {
     };
 
     try {
-      const { result, providerName: usedProvider, model: usedModel, fallbackUsed, attempts } =
+      const { result, providerName: usedProvider, model: usedModel, fallbackUsed, attempts, threadResumed } =
         await executeWithFallback({
           providerName,
-          provider,
           model: model || undefined,
           body,
-          prompt,
+          messages,
           systemPrompt,
-          threadId: existingThreadId || undefined,
+          sessionId,
           wantsStream: true,
           onDelta,
         });
-
-      if (sessionId && result.threadId) sessions.set(usedProvider, sessionId, result.threadId);
 
       // Flush anything not yet streamed.
       if (!emittedAny && result.text) onDelta(result.text);
@@ -326,6 +339,7 @@ async function handleChatCompletions(req, res) {
         streaming: true,
         fallback_used: fallbackUsed,
         attempts: attempts.length,
+        thread_resumed: threadResumed,
         session_id: sessionId,
         input_tokens: result.usage?.input_tokens || result.usage?.prompt_tokens || 0,
         output_tokens: result.usage?.output_tokens || result.usage?.completion_tokens || 0,
@@ -359,20 +373,17 @@ async function handleChatCompletions(req, res) {
 
   // --- Non-streaming path ---
   try {
-    const { result, providerName: usedProvider, model: usedModel, fallbackUsed, attempts } =
+    const { result, providerName: usedProvider, model: usedModel, fallbackUsed, attempts, threadResumed } =
       await executeWithFallback({
         providerName,
-        provider,
         model: model || undefined,
         body,
-        prompt,
+        messages,
         systemPrompt,
-        threadId: existingThreadId || undefined,
+        sessionId,
         wantsStream: false,
         onDelta: null,
       });
-
-    if (sessionId && result.threadId) sessions.set(usedProvider, sessionId, result.threadId);
 
     logger.log({
       method: 'POST',
@@ -385,6 +396,7 @@ async function handleChatCompletions(req, res) {
       streaming: false,
       fallback_used: fallbackUsed,
       attempts: attempts.length,
+      thread_resumed: threadResumed,
       session_id: sessionId,
       input_tokens: result.usage?.input_tokens || result.usage?.prompt_tokens || 0,
       output_tokens: result.usage?.output_tokens || result.usage?.completion_tokens || 0,

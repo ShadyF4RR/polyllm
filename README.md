@@ -285,6 +285,23 @@ export POLYLLM_FALLBACK='{"claude":[{"provider":"codex","model":"gpt-6.3-astra"}
 
 When a request to `claude` fails, polyllm tries `codex`, then `mistral`. The response includes the actual provider used. The log records `fallback_used: true` and the number of attempts.
 
+### Per-Provider Thread Continuity
+
+When using `x-polyllm-session` with fallback chains, **each provider maintains its own independent thread** for the session:
+
+```
+Session "conv-1":
+  claude:abc123  ← Claude's thread (tool calls, file edits, reasoning)
+  codex:def456   ← Codex's thread (separate agentic context)
+  mistral:—      ← HTTP provider (stateless, no thread)
+```
+
+- **Failover**: Claude fails → Codex resumes *its own* thread (or starts fresh with full text history)
+- **Failback**: Claude recovers → resumes *its original* thread with all agentic context intact
+- **Switching**: Using `claude-*` then `gpt-*` models in the same session gives each provider its own thread
+
+This means tool calls, file modifications, and reasoning traces are preserved per provider. The text message history is always shared (flattened into the prompt for fresh threads). The log records `thread_resumed: true/false` for each request.
+
 ### Rate Limiting
 
 Token bucket rate limiter with per-client tracking (by API key or IP).
