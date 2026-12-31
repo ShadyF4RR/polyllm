@@ -1,5 +1,5 @@
 {
-  "name": "chat2api",
+  "name": "polyllm",
   "version": "2.0.0",
   "description": "OpenAI-compatible API server bridging multiple AI providers (Codex, Claude, Mistral, Ollama)",
   "main": "server.js",

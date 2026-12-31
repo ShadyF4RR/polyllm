@@ -13,7 +13,7 @@ const { messagesToPrompt, lastUserMessage, extractSystemPrompt } = require('./sr
 const CONFIG = {
   port: parseInt(process.env.PORT || '8080', 10),
   host: process.env.HOST || '127.0.0.1',
-  apiKey: process.env.CHAT2API_KEY || '',           // empty = no auth
+  apiKey: process.env.POLYLLM_KEY || '',            // empty = no auth
 };
 
 const sessions = new SessionStore();
@@ -113,8 +113,8 @@ async function handleChatCompletions(req, res) {
 
   const model = body.model || '';
   const wantsStream = body.stream === true;
-  const sessionId = req.headers['x-chat2api-session'] || null;
-  const explicitProvider = req.headers['x-chat2api-provider'] || null;
+  const sessionId = req.headers['x-polyllm-session'] || null;
+  const explicitProvider = req.headers['x-polyllm-provider'] || null;
 
   // Resolve which provider handles this request.
   const { name: providerName, provider } = resolveProvider(model, explicitProvider);
@@ -217,7 +217,7 @@ const server = http.createServer(async (req, res) => {
     res.writeHead(204, {
       'Access-Control-Allow-Origin': '*',
       'Access-Control-Allow-Methods': 'GET, POST, OPTIONS',
-      'Access-Control-Allow-Headers': 'Authorization, Content-Type, x-chat2api-session, x-chat2api-provider',
+      'Access-Control-Allow-Headers': 'Authorization, Content-Type, x-polyllm-session, x-polyllm-provider',
       'Access-Control-Max-Age': '86400',
     });
     res.end();
@@ -258,7 +258,7 @@ const server = http.createServer(async (req, res) => {
 });
 
 server.listen(CONFIG.port, CONFIG.host, () => {
-  console.log(`chat2api listening on http://${CONFIG.host}:${CONFIG.port}`);
+  console.log(`polyllm listening on http://${CONFIG.host}:${CONFIG.port}`);
   console.log(`  Providers    : ${Object.keys(PROVIDERS).join(', ')}`);
   console.log(`  Auth         : ${CONFIG.apiKey ? 'enabled' : 'disabled'}`);
   console.log(`  Endpoints    : POST /v1/chat/completions, GET /v1/models, GET /health`);

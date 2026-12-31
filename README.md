@@ -1,14 +1,14 @@
 <img src="assets/icon.svg" width="64" height="64" alt="">
 
-# chat2api
+# polyllm
 
 **One OpenAI-compatible API for all your AI providers.**
 
-chat2api is a zero-dependency Node.js server that sits in front of multiple AI backends — **Codex CLI**, **Claude Code CLI**, **Mistral API**, and **Ollama** — and exposes them all through a single OpenAI-compatible endpoint. Point any OpenAI-compatible client (Open WebUI, LibreChat, Continue, curl, your own app) at chat2api and switch between providers just by changing the model name.
+polyllm is a zero-dependency Node.js server that sits in front of multiple AI backends — **Codex CLI**, **Claude Code CLI**, **Mistral API**, and **Ollama** — and exposes them all through a single OpenAI-compatible endpoint. Point any OpenAI-compatible client (Open WebUI, LibreChat, Continue, curl, your own app) at polyllm and switch between providers just by changing the model name.
 
 ```
                  ┌─────────────────┐
-  OpenAI client ─▶│    chat2api     │
+  OpenAI client ─▶│     polyllm     │
   (any tool)     │  :8080/v1/...   │
                  └────┬───┬───┬───┘
                       │   │   │
@@ -30,17 +30,17 @@ chat2api is a zero-dependency Node.js server that sits in front of multiple AI b
 - **Multi-provider** — Codex, Claude, Mistral, Ollama behind one API
 - **Auto-detection** — provider is chosen from the model name (`gpt-*` → Codex, `claude-*` → Claude, etc.)
 - **Streaming** — SSE token-by-token streaming for all providers
-- **Session continuity** — multi-turn conversations via `x-chat2api-session` header
+- **Session continuity** — multi-turn conversations via `x-polyllm-session` header
 - **Zero dependencies** — pure Node.js 18+, no `npm install` needed
-- **Optional auth** — set `CHAT2API_KEY` to require a bearer token
+- **Optional auth** — set `POLYLLM_KEY` to require a bearer token
 - **CORS enabled** — works with browser-based clients out of the box
 
 ## Quick Start
 
 ```bash
 # Clone and run — no npm install needed
-git clone https://github.com/ShadyF4RR/chat2api.git
-cd chat2api
+git clone https://github.com/ShadyF4RR/polyllm.git
+cd polyllm
 node server.js
 ```
 
@@ -134,7 +134,7 @@ OpenAI-compatible chat completions.
 ```bash
 curl -X POST http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -H 'Authorization: Bearer your-chat2api-key' \
+  -H 'Authorization: Bearer your-polyllm-key' \
   -d '{
     "model": "claude-sonnet-4-6",
     "messages": [
@@ -149,9 +149,9 @@ curl -X POST http://127.0.0.1:8080/v1/chat/completions \
 
 | Header | Description |
 |---|---|
-| `Authorization: Bearer <key>` | Required when `CHAT2API_KEY` is set |
-| `x-chat2api-session: <id>` | Enable multi-turn session continuity |
-| `x-chat2api-provider: <name>` | Force a specific provider (`codex`, `claude`, `mistral`, `ollama`) |
+| `Authorization: Bearer <key>` | Required when `POLYLLM_KEY` is set |
+| `x-polyllm-session: <id>` | Enable multi-turn session continuity |
+| `x-polyllm-provider: <name>` | Force a specific provider (`codex`, `claude`, `mistral`, `ollama`) |
 
 **Response** (non-streaming):
 
@@ -191,19 +191,19 @@ curl http://127.0.0.1:8080/health
 
 ## Multi-Turn Conversations
 
-Send an `x-chat2api-session` header with any unique ID. The first request starts a new conversation thread; follow-up requests resume it.
+Send an `x-polyllm-session` header with any unique ID. The first request starts a new conversation thread; follow-up requests resume it.
 
 ```bash
 # Turn 1
 curl -X POST http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -H 'x-chat2api-session: my-conv-1' \
+  -H 'x-polyllm-session: my-conv-1' \
   -d '{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"What is 2+2?"}]}'
 
 # Turn 2 — resumes the same thread, only sends the new message
 curl -X POST http://127.0.0.1:8080/v1/chat/completions \
   -H 'Content-Type: application/json' \
-  -H 'x-chat2api-session: my-conv-1' \
+  -H 'x-polyllm-session: my-conv-1' \
   -d '{"model":"gpt-6.3-astra","messages":[
     {"role":"user","content":"What is 2+2?"},
     {"role":"assistant","content":"4"},
@@ -219,7 +219,7 @@ Sessions are namespaced per provider and expire after 1 hour of inactivity. They
 |---|---|---|
 | `PORT` | `8080` | Listen port |
 | `HOST` | `127.0.0.1` | Listen address (use `0.0.0.0` for LAN access) |
-| `CHAT2API_KEY` | *(empty)* | Require `Authorization: Bearer <key>` when set |
+| `POLYLLM_KEY` | *(empty)* | Require `Authorization: Bearer <key>` when set |
 
 Provider-specific variables are documented in each provider section above.
 
@@ -227,23 +227,23 @@ Provider-specific variables are documented in each provider section above.
 
 ### Linux (systemd)
 
-Create `/etc/systemd/system/chat2api.service`:
+Create `/etc/systemd/system/polyllm.service`:
 
 ```ini
 [Unit]
-Description=chat2api - OpenAI-compatible AI provider bridge
+Description=polyllm - OpenAI-compatible AI provider bridge
 After=network.target
 
 [Service]
 Type=simple
 User=youruser
-WorkingDirectory=/opt/chat2api
+WorkingDirectory=/opt/polyllm
 ExecStart=/usr/bin/node server.js
 Restart=always
 RestartSec=5
 Environment=PORT=8080
 Environment=HOST=0.0.0.0
-Environment=CHAT2API_KEY=your-secret-key
+Environment=POLYLLM_KEY=your-secret-key
 Environment=MISTRAL_API_KEY=your-mistral-key
 
 [Install]
@@ -252,60 +252,60 @@ WantedBy=multi-user.target
 
 ```bash
 sudo systemctl daemon-reload
-sudo systemctl enable chat2api
-sudo systemctl start chat2api
-sudo systemctl status chat2api
+sudo systemctl enable polyllm
+sudo systemctl start polyllm
+sudo systemctl status polyllm
 ```
 
 ### macOS (launchd)
 
-Create `~/Library/LaunchAgents/com.chat2api.plist`:
+Create `~/Library/LaunchAgents/com.polyllm.plist`:
 
 ```xml
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
 <plist version="1.0">
 <dict>
-  <key>Label</key><string>com.chat2api</string>
+  <key>Label</key><string>com.polyllm</string>
   <key>ProgramArguments</key>
-  <array><string>/usr/local/bin/node</string><string>/Users/you/chat2api/server.js</string></array>
-  <key>WorkingDirectory</key><string>/Users/you/chat2api</string>
+  <array><string>/usr/local/bin/node</string><string>/Users/you/polyllm/server.js</string></array>
+  <key>WorkingDirectory</key><string>/Users/you/polyllm</string>
   <key>RunAtLoad</key><true/>
   <key>KeepAlive</key><true/>
-  <key>StandardOutPath</key><string>/tmp/chat2api.log</string>
-  <key>StandardErrorPath</key><string>/tmp/chat2api.err</string>
+  <key>StandardOutPath</key><string>/tmp/polyllm.log</string>
+  <key>StandardErrorPath</key><string>/tmp/polyllm.err</string>
   <key>EnvironmentVariables</key>
   <dict>
     <key>PORT</key><string>8080</string>
-    <key>CHAT2API_KEY</key><string>your-secret-key</string>
+    <key>POLYLLM_KEY</key><string>your-secret-key</string>
   </dict>
 </dict>
 </plist>
 ```
 
 ```bash
-launchctl load ~/Library/LaunchAgents/com.chat2api.plist
+launchctl load ~/Library/LaunchAgents/com.polyllm.plist
 ```
 
 ### Windows (Task Scheduler)
 
 ```powershell
 # Run as administrator
-$action = New-ScheduledTaskAction -Execute "node.exe" -Argument "C:\path\to\chat2api\server.js" -WorkingDirectory "C:\path\to\chat2api"
+$action = New-ScheduledTaskAction -Execute "node.exe" -Argument "C:\path\to\polyllm\server.js" -WorkingDirectory "C:\path\to\polyllm"
 $trigger = New-ScheduledTaskTrigger -AtStartup
 $principal = New-ScheduledTaskPrincipal -UserId "$env:USERNAME" -LogonType S4U -RunLevel Highest
 $settings = New-ScheduledTaskSettingsSet -RestartCount 3 -RestartInterval (New-TimeSpan -Minutes 1)
-Register-ScheduledTask -TaskName "chat2api" -Action $action -Trigger $trigger -Principal $principal -Settings $settings
-Start-ScheduledTask -TaskName "chat2api"
+Register-ScheduledTask -TaskName "polyllm" -Action $action -Trigger $trigger -Principal $principal -Settings $settings
+Start-ScheduledTask -TaskName "polyllm"
 ```
 
 Or simply use `nssm` (Non-Sucking Service Manager):
 
 ```powershell
-nssm install chat2api "C:\Program Files\nodejs\node.exe" "C:\path\to\chat2api\server.js"
-nssm set chat2api AppDirectory "C:\path\to\chat2api"
-nssm set chat2api AppEnvironmentExtra "PORT=8080" "CHAT2API_KEY=your-secret"
-nssm start chat2api
+nssm install polyllm "C:\Program Files\nodejs\node.exe" "C:\path\to\polyllm\server.js"
+nssm set polyllm AppDirectory "C:\path\to\polyllm"
+nssm set polyllm AppEnvironmentExtra "PORT=8080" "POLYLLM_KEY=your-secret"
+nssm start polyllm
 ```
 
 ### Docker
@@ -320,35 +320,35 @@ CMD ["node", "server.js"]
 ```
 
 ```bash
-docker build -t chat2api .
-docker run -d --name chat2api -p 8080:8080 \
-  -e CHAT2API_KEY=your-secret \
+docker build -t polyllm .
+docker run -d --name polyllm -p 8080:8080 \
+  -e POLYLLM_KEY=your-secret \
   -e MISTRAL_API_KEY=your-mistral-key \
   --restart unless-stopped \
-  chat2api
+  polyllm
 ```
 
 ### pm2 (any platform)
 
 ```bash
 npm install -g pm2
-pm2 start server.js --name chat2api
+pm2 start server.js --name polyllm
 pm2 save
 pm2 startup   # follow the instructions shown
 ```
 
 ## Using with OpenAI Clients
 
-Point any OpenAI-compatible client at your chat2api instance:
+Point any OpenAI-compatible client at your polyllm instance:
 
 | Client | Base URL | API Key |
 |---|---|---|
-| Open WebUI | `http://your-server:8080/v1` | Your `CHAT2API_KEY` |
-| LibreChat | `http://your-server:8080/v1` | Your `CHAT2API_KEY` |
-| Continue | `http://your-server:8080/v1` | Your `CHAT2API_KEY` |
-| curl / code | `http://your-server:8080/v1` | Your `CHAT2API_KEY` |
+| Open WebUI | `http://your-server:8080/v1` | Your `POLYLLM_KEY` |
+| LibreChat | `http://your-server:8080/v1` | Your `POLYLLM_KEY` |
+| Continue | `http://your-server:8080/v1` | Your `POLYLLM_KEY` |
+| curl / code | `http://your-server:8080/v1` | Your `POLYLLM_KEY` |
 
-Then use any supported model name — chat2api routes it to the right provider automatically.
+Then use any supported model name — polyllm routes it to the right provider automatically.
 
 ## Development
 
